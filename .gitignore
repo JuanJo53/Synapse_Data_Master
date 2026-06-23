@@ -60,3 +60,6 @@ coat_profile/
 # Logs
 *_log.txt
 
+# Data Files
+*.csv
+
