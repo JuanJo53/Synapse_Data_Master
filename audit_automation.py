@@ -712,11 +712,7 @@ def read_rows(path):
     return rows, fieldnames, delim
 
 
-def write_rows(path, rows, fieldnames, delimiter=","):
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter=delimiter)
-        writer.writeheader()
-        writer.writerows(rows)
+
 
 
 def row_is_done(row):
