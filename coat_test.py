@@ -30,7 +30,7 @@ def main():
         )
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-        c.wait_for_login(page)
+        page = c.wait_for_login(page)   # COAT may open in a new tab
 
         result = c.lookup_coat(page, caid, {})
         status = result.get("COAT status")

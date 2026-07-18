@@ -5,7 +5,7 @@ One browser, one login, all rows. For each row: open the COAT app (via the
 Microsoft MyApps launcher), search the ROOFTOP_ACCOUNT_CAID, open the matching
 entity (double-click the entity-name cell), scroll to the business-operation
 section, and read the value(s) in the ids-react-box element(s). The combined
-value is written to the "COAT status" column. Saves after every row; resumes
+value is written to the "COAT Status" column. Saves after every row; resumes
 if it crashes. Accounts are cached per run so a repeated CAID is only scraped
 once.
 
@@ -28,42 +28,59 @@ from pathlib import Path
 CSV_PATH = "audit.csv"
 KEY_COLUMN = "ROOFTOP_ACCOUNT_CAID"          # column G, e.g. "CA11252814"
 
-LOOKUP_COLUMNS = ["COAT status"]
+LOOKUP_COLUMNS = ["COAT Status"]
 JUDGMENT_COLUMNS = []
 
 PROFILE_DIR = "coat_profile"                 # separate from the VinSolutions one
 HEADLESS = False
 WINDOW = {"width": 1920, "height": 1080}
 
-# MyApps launcher link used for the FIRST Microsoft sign-in (SSO redirect).
+# The MyApps portal: sign in here, then click the COAT tile to launch the app.
+# (Hitting the launcher link directly, before a portal session exists, fails -
+# which is why the old flow didn't open the page.)
+MYAPPS_URL = "https://myapps.microsoft.com/"
+# The COAT app tile on the portal. We try its exact id, an id-prefix match,
+# and finally the launcher link it points to.
+COAT_TILE_SELECTORS = [
+    "#product-tile-e093ea7a-a94a-4c35-8270-cd0a4bd84ffd-footer",
+    "[id^='product-tile-e093ea7a-a94a-4c35-8270-cd0a4bd84ffd']",
+    "a[href*='launcher.myapps.microsoft.com/api/signin/27bc914f']",
+]
+# The launcher link the tile points to (fallback if the tile can't be clicked).
 COAT_URL = ("https://launcher.myapps.microsoft.com/api/signin/"
             "27bc914f-bfdb-4510-a676-0847856274e8"
             "?tenantId=7c7fea3f-e205-448e-b10a-701c54916e39")
-# The COAT app home (search page). Each row navigates here for a fresh search,
-# which avoids re-running the launcher's signin API on every lookup.
+# The COAT search page is the app root (the search box lives there). Each row
+# navigates here for a fresh search, which also avoids re-running the launcher.
 COAT_APP_URL = "https://coat2.coxautoinc.com/"
 
 # Value written when there is no business-operation value to report.
 COAT_NOT_FOUND_VALUE = "Coat no found"
 
-# ---- Selectors (tune here after the first live run) ----
-# Search box: the MUI text field. The css-* class is build-generated and may
-# change, so we try several increasingly-generic selectors and use the first.
+# ---- Selectors (from the real COAT page) ----
+# Search box: exact id, with placeholder/MUI fallbacks just in case.
 SEARCH_INPUT_SELECTORS = [
+    "#quick-search-box",                       # exact id on the COAT search page
+    "input[autocomplete='quickSerach']",       # (their spelling) autocomplete attr
+    "input[placeholder*='common org']",
     "input.MuiInputBase-input",
-    ".MuiInputBase-adornedEnd input",
-    ".MuiInputBase-adornedStart input",
-    ".MuiOutlinedInput-root input",
-    ".css-1bt8r33 input",
     "input[type='text']",
 ]
-# Magnifying-glass icon: matched by the start of its SVG path "d" attribute.
-SEARCH_ICON_PATH = "path[d^='M6.80407 1.44974']"
-# Search result cell to double-click to open the entity.
-ENTITY_CELL = "td.ant-table-cell.entity-name"
-# Section header and the value box(es) underneath it.
+# Magnifying-glass icon: the IDS React component; SVG path is a fallback.
+SEARCH_ICON_SELECTORS = [
+    "[data-ids-react-component-name='ids-react-MagnifyingGlassIcon']",
+    "svg[data-ids-react-component-name='ids-react-MagnifyingGlassIcon']",
+    "path[d^='M6.80407 1.44974']",
+]
+# Search-result rows in the ant-table; double-click the first to open it.
+ENTITY_CELL_SELECTORS = [
+    "td.ant-table-cell.entity-name",
+    ".ant-table-tbody tr.ant-table-row td.entity-name",
+    ".ant-table-tbody tr.ant-table-row",
+]
+# Section header and the value box(es) to read (by IDS React component name).
 BIZ_OP_HEADER = "h4.business-operation-type-name"
-VALUE_BOX = "div.ids-react-box"
+VALUE_BOX = "[data-ids-react-component-name='ids-react-box']"
 
 LOG_FILE = "coat_log.txt"
 _APP_HOME = None        # resolved app URL after login (avoids re-hitting signin)
@@ -95,10 +112,14 @@ def lookup_coat(page, key, row):
     """Return {'COAT status': value} for one ROOFTOP_ACCOUNT_CAID."""
     if key in _CACHE:
         log.info("[%s] cached -> %r", key, _CACHE[key])
-        return {"COAT status": _CACHE[key]}
+        return {"COAT Status": _CACHE[key]}
 
     log.info("[%s] navigating to COAT", key)
-    page.goto(_APP_HOME or COAT_APP_URL, wait_until="domcontentloaded")
+    try:
+        page.goto(_APP_HOME or COAT_APP_URL, wait_until="domcontentloaded",
+                  timeout=20000)
+    except Exception:
+        pass
 
     # Readiness / auth check: the search box only exists once SSO is through.
     if _find_visible(page, SEARCH_INPUT_SELECTORS, timeout=20000) is None:
@@ -115,42 +136,54 @@ def lookup_coat(page, key, row):
 
     _CACHE[key] = status
     log.info("[%s] COAT status=%r", key, status)
-    return {"COAT status": status}
+    return {"COAT Status": status}
 
 
 def _search_account(page, key):
-    """Type the CAID into the search box and trigger the search."""
+    """Put the CAID in the search box (reliably, like a paste) and search."""
     box = _find_visible(page, SEARCH_INPUT_SELECTORS, timeout=15000)
     if box is None:
         log.error("[%s] search box not found", key)
         return False
-    box.click()
     try:
-        box.fill("")
+        box.click()
+        box.fill(key)               # set the whole value at once (paste-like)
+    except Exception as e:
+        log.warning("[%s] fill failed (%s); typing instead", key, e)
+        try:
+            box.fill("")
+        except Exception:
+            pass
+        _human_type(box, key)
+    page.wait_for_timeout(500)
+    try:                            # confirm the value actually landed
+        log.info("[%s] search box value=%r", key, box.input_value())
     except Exception:
         pass
-    _human_type(box, key)
-    page.wait_for_timeout(600)
-    _click_search(page, key)
-    page.wait_for_timeout(1200)
+    try:
+        box.press("Enter")          # Enter is the most reliable trigger
+    except Exception as e:
+        log.warning("[%s] Enter on search box failed: %s", key, e)
+    _click_search(page, key)        # also click the magnifying glass
+    page.wait_for_timeout(2500)     # give the results time to load
     return True
 
 
 def _click_search(page, key):
     """Click the magnifying-glass icon; fall back to pressing Enter."""
-    try:
-        icon = page.query_selector(SEARCH_ICON_PATH)
-        if icon:
+    for sel in SEARCH_ICON_SELECTORS:
+        icon = page.query_selector(sel)
+        if not icon:
+            continue
+        try:
             handle = icon.evaluate_handle(
-                "e => e.closest('button') || e.closest('[role=button]') "
-                "|| e.closest('svg')")
+                "e => e.closest('button') || e.closest('[role=button]') || e")
             el = handle.as_element() if handle else None
-            if el:
-                el.click()
-                log.info("[%s] clicked search icon", key)
-                return True
-    except Exception as e:
-        log.warning("[%s] search icon click failed: %s", key, e)
+            (el or icon).click()
+            log.info("[%s] clicked search icon (%s)", key, sel)
+            return True
+        except Exception as e:
+            log.warning("[%s] icon click failed (%s): %s", key, sel, e)
     try:
         box = _find_visible(page, SEARCH_INPUT_SELECTORS, timeout=4000)
         if box:
@@ -163,16 +196,44 @@ def _click_search(page, key):
 
 
 def _open_entity(page, key):
-    """Double-click the first entity-name result cell to open the detail."""
-    try:
-        page.wait_for_selector(ENTITY_CELL, state="visible", timeout=15000)
-    except Exception:
-        log.error("[%s] no result row (entity-name cell) found", key)
-        return False
-    cells = page.query_selector_all(ENTITY_CELL)
-    log.info("[%s] %d entity result(s)", key, len(cells))
+    """Double-click the first result row to open the detail."""
+    # Poll up to ~12s for results to render (any of the selectors).
+    cells, used, waited = None, None, 0
+    while waited < 12 and not cells:
+        for sel in ENTITY_CELL_SELECTORS:
+            found = page.query_selector_all(sel)
+            if found:
+                cells, used = found, sel
+                break
+        if cells:
+            break
+        page.wait_for_timeout(500)
+        waited += 0.5
     if not cells:
+        # Save a screenshot + dump HTML so we can SEE the real results structure.
+        try:
+            page.screenshot(path="coat_debug.png", full_page=True)
+            log.info("[%s] saved screenshot -> coat_debug.png", key)
+        except Exception as e:
+            log.warning("[%s] screenshot failed: %s", key, e)
+        try:
+            html = page.evaluate(
+                "() => {const t = document.querySelector('.ant-table')"
+                " || document.querySelector('[role=listbox]')"
+                " || document.querySelector('[class*=autocomplete]')"
+                " || document.querySelector('[class*=result]')"
+                " || document.querySelector('main') || document.body;"
+                " return t ? t.outerHTML.slice(0, 3000) : '(no container)';}")
+            log.info("[%s] results-area HTML: %s", key, html)
+        except Exception:
+            pass
+        log.error("[%s] no result rows found (tried %s)", key, ENTITY_CELL_SELECTORS)
         return False
+    log.info("[%s] %d result(s) via %s", key, len(cells), used)
+    try:
+        cells[0].scroll_into_view_if_needed()
+    except Exception:
+        pass
     try:
         cells[0].dblclick()
     except Exception as e:
@@ -187,52 +248,65 @@ def _open_entity(page, key):
 
 
 def _read_coat_status(page, key):
-    """Find the business-operation section and join its ids-react-box value(s).
-
-    Walks up from the header to the nearest container that holds ids-react-box
-    elements, so we read the values that belong to that section. Returns the
-    comma-joined values, or COAT_NOT_FOUND_VALUE when there are none.
-    """
+    """Find the VinSolutions section under Business Operation IDs and read
+    its ids-react-box value(s). Returns comma-joined values, or
+    COAT_NOT_FOUND_VALUE when no VinSolutions section / no values."""
     ctx = _ctx_with(page, BIZ_OP_HEADER, total_wait=15000)
     if ctx is None:
-        log.warning("[%s] business-operation header NOT found", key)
+        log.warning("[%s] business-operation headers NOT found", key)
         return COAT_NOT_FOUND_VALUE
-
-    # Scroll the header into view in case the values are lazily rendered.
-    try:
-        h = ctx.query_selector(BIZ_OP_HEADER)
-        if h:
-            h.scroll_into_view_if_needed()
-            page.wait_for_timeout(600)
-    except Exception:
-        pass
 
     result = ctx.evaluate(
         """(sel) => {
-            const h = document.querySelector(sel.header);
-            if (!h) return {found: false, values: [], html: ""};
-            let cont = h.parentElement;
-            for (let i = 0; i < 6 && cont; i++) {
-                const boxes = cont.querySelectorAll(sel.box);
-                if (boxes.length) {
-                    return {
-                        found: true,
-                        values: Array.from(boxes)
-                            .map(b => (b.innerText || "").trim())
-                            .filter(Boolean),
-                        html: cont.outerHTML.slice(0, 1500)
-                    };
-                }
-                cont = cont.parentElement;
+            // Find ALL h4.business-operation-type-name, pick "VinSolutions".
+            const headers = document.querySelectorAll(sel.header);
+            let vinH = null;
+            const names = [];
+            for (const h of headers) {
+                const txt = (h.innerText || "").trim();
+                names.push(txt);
+                if (txt.toLowerCase().includes("vinsolution")) vinH = h;
             }
-            return {found: true, values: [],
-                    html: (h.parentElement || h).outerHTML.slice(0, 1500)};
+            if (!vinH) return {found: false, values: [], names: names, html: ""};
+            // The VinSolutions section lives inside a container like
+            // div#VIN-boid-assignments-list-item. Walk up to find it,
+            // then read all ids-react-box values inside it.
+            let cont = vinH.closest('[id*="VIN"][id*="boid"]')
+                    || vinH.closest('.ids-list-item')
+                    || vinH.closest('.boid-assignments-list-item');
+            // Fallback: walk up until we find ids-react-box elements.
+            if (!cont) {
+                cont = vinH.parentElement;
+                for (let i = 0; i < 8 && cont; i++) {
+                    if (cont.querySelectorAll(sel.box).length) break;
+                    cont = cont.parentElement;
+                }
+            }
+            if (!cont) cont = vinH.parentElement;
+            const noAssign = cont.querySelector('[class*="no-assignments"],'
+                + '[data-testid*="no-VIN-assignments"]');
+            if (noAssign) return {found: true, values: [], names: names,
+                    noAssign: true, html: cont.outerHTML.slice(0, 1500)};
+            const boxes = cont.querySelectorAll(sel.box);
+            return {
+                found: true,
+                values: Array.from(boxes)
+                    .map(b => (b.innerText || "").trim())
+                    .filter(Boolean),
+                names: names,
+                html: cont.outerHTML.slice(0, 1500)
+            };
         }""",
         {"header": BIZ_OP_HEADER, "box": VALUE_BOX})
 
-    log.info("[%s] section HTML (first 1500): %s", key, result.get("html", ""))
+    names = result.get("names") or []
+    log.info("[%s] sections found: %s", key, names)
+    if not result.get("found"):
+        log.warning("[%s] 'VinSolutions' section NOT found among: %s", key, names)
+        return COAT_NOT_FOUND_VALUE
+    log.info("[%s] VinSolutions HTML (first 1500): %s", key, result.get("html", ""))
     values = result.get("values") or []
-    log.info("[%s] ids-react-box values: %r", key, values)
+    log.info("[%s] VinSolutions ids-react-box values: %r", key, values)
     if not values:
         return COAT_NOT_FOUND_VALUE
     return ", ".join(values)
@@ -276,28 +350,42 @@ def _ctx_with(page, selector, total_wait=15000):
 
 
 def wait_for_login(page):
+    """Navigate to COAT using the SSO cookies saved during the manual Phase 1.
+    The user already signed in and opened COAT in a plain browser; now
+    Playwright re-opens the same profile and goes straight to the app."""
     global _APP_HOME
-    page.goto(COAT_URL, wait_until="domcontentloaded")
+    try:
+        page.goto(COAT_APP_URL, wait_until="domcontentloaded", timeout=25000)
+    except Exception:
+        pass
+    box = _find_visible(page, SEARCH_INPUT_SELECTORS, timeout=15000)
+    if box:
+        _APP_HOME = page.url or COAT_APP_URL
+        log.info("COAT open; app home=%s", _APP_HOME)
+        return page
+    log.warning("search box not found at %s; asking user", page.url)
+    ctx = page.context
     while True:
         ans = input(
             "\n--------------------------------------------------\n"
-            "1) Log into COAT (Microsoft sign-in) in the browser window.\n"
-            "2) When you see the COAT search page, type 'yes' and press\n"
-            "   Enter (or 'q' to quit): "
+            "  Couldn't find the COAT search bar automatically.\n"
+            "  In the browser, navigate to the COAT search page,\n"
+            "  then type 'yes' and press Enter (or 'q' to quit): "
         ).strip().lower()
         if ans == "q":
             sys.exit("Quit.")
         if ans != "yes":
-            print("   -> type 'yes' once the COAT search page is loaded.")
             continue
-        box = _find_visible(page, SEARCH_INPUT_SELECTORS, timeout=8000)
-        if box:
-            # Prefer the known app URL; fall back to wherever SSO landed.
-            _APP_HOME = COAT_APP_URL if "coat2" in (page.url or "") else page.url
-            log.info("login confirmed; app home=%s", _APP_HOME)
-            return
-        print("   -> Can't see the COAT search box yet. Finish loading, "
-              "then type 'yes' again.")
+        for p in reversed(ctx.pages):
+            try:
+                b = _find_visible(p, SEARCH_INPUT_SELECTORS, timeout=3000)
+                if b:
+                    _APP_HOME = p.url or COAT_APP_URL
+                    log.info("COAT open; app home=%s", _APP_HOME)
+                    return p
+            except Exception:
+                continue
+        print("   -> Still can't find the search box. Try again.")
 
 
 SYSTEMS = [lookup_coat]
@@ -305,10 +393,43 @@ SYSTEMS = [lookup_coat]
 # ======================================================================
 # ENGINE
 # ======================================================================
+_ENC_CACHE = {}
+
+
+def _read_encoding(path):
+    """Return the encoding to read a CSV with: UTF-8 (with optional BOM) when
+    it decodes cleanly, otherwise Windows-1252. Excel often re-saves CSVs as
+    Windows-1252, where byte 0xA0 (non-breaking space) is NOT valid UTF-8.
+    Cached per path so we only probe (and warn) once per run."""
+    key = str(path)
+    if key in _ENC_CACHE:
+        return _ENC_CACHE[key]
+    try:
+        with open(path, "rb") as fb:
+            if fb.read(4) == b"PK\x03\x04":          # ZIP magic = .xlsx, not CSV
+                log.error("%s looks like an Excel .xlsx workbook, not a CSV. "
+                          "Open it in Excel and use Save As -> CSV UTF-8.", path)
+    except Exception:
+        pass
+    enc = "latin-1"
+    for cand in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            with open(path, encoding=cand) as f:
+                f.read()
+            enc = cand
+            break
+        except UnicodeDecodeError:
+            continue
+    if enc != "utf-8-sig":
+        log.warning("%s is not UTF-8; reading as %s", path, enc)
+    _ENC_CACHE[key] = enc
+    return enc
+
+
 def _detect_delimiter(path):
     """Guess the CSV delimiter from the header line (comma/semicolon/tab/pipe)."""
     try:
-        with open(path, newline="", encoding="utf-8-sig") as f:
+        with open(path, newline="", encoding=_read_encoding(path)) as f:
             first = f.readline()
     except Exception:
         return ","
@@ -319,10 +440,15 @@ def _detect_delimiter(path):
 
 def read_rows(path):
     delim = _detect_delimiter(path)
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with open(path, newline="", encoding=_read_encoding(path)) as f:
         reader = csv.DictReader(f, delimiter=delim)
         rows = list(reader)
-        fieldnames = list(reader.fieldnames or [])
+        raw_fieldnames = list(reader.fieldnames or [])
+    fieldnames = [h.strip() for h in raw_fieldnames]
+    if fieldnames != raw_fieldnames:
+        log.warning("stripped whitespace from header(s): %s",
+                    {o: n for o, n in zip(raw_fieldnames, fieldnames) if o != n})
+        rows = [{h.strip(): v for h, v in r.items()} for r in rows]
     log.info("CSV delimiter=%r; columns found: %s", delim, fieldnames)
     return rows, fieldnames, delim
 
@@ -387,8 +513,39 @@ def main():
             for r in rows:
                 r.setdefault(col, "")
 
+    import subprocess
     from playwright.sync_api import sync_playwright
 
+    # Phase 1: open the browser WITHOUT Playwright so it runs at full speed
+    # while the user signs in and navigates to COAT manually.
+    pw_mgr = sync_playwright().start()
+    browser_path = pw_mgr.chromium.executable_path
+    pw_mgr.stop()
+
+    profile_abs = str(Path(PROFILE_DIR).resolve())
+    proc = subprocess.Popen([
+        browser_path,
+        f"--user-data-dir={profile_abs}",
+        f"--window-size={WINDOW['width']},{WINDOW['height']}",
+        "--remote-debugging-port=0",     # let Chrome pick a free port
+        MYAPPS_URL,
+    ])
+
+    input(
+        "\n--------------------------------------------------\n"
+        "  The browser opened myapps.microsoft.com for you.\n"
+        "  Now do your thing:\n"
+        "    - Sign in\n"
+        "    - Open a new tab, paste the COAT link, click the app\n"
+        "    - Navigate until you see the COAT search bar\n\n"
+        "  The browser is yours — full speed, no debugger.\n"
+        "  When the COAT search page is ready, type 'yes' and Enter: "
+    )
+    proc.terminate()
+    proc.wait()
+
+    # Phase 2: now re-open the SAME profile with Playwright to automate.
+    # The SSO cookies from Phase 1 are saved in the profile.
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
             PROFILE_DIR,
@@ -398,7 +555,7 @@ def main():
         )
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-        wait_for_login(page)
+        page = wait_for_login(page)   # finds COAT via saved session
 
         total = len(rows)
         for i, row in enumerate(rows, 1):
@@ -409,7 +566,6 @@ def main():
             log.info("[%d/%d] === processing %s ===", i, total, key)
             fill_row(page, row)
             write_rows(path, rows, fieldnames, delim)
-            time.sleep(0.5)
 
         ctx.close()
     log.info("=== COAT audit run finished ===")

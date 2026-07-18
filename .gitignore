@@ -63,3 +63,11 @@ coat_profile/
 # Data Files
 *.csv
 
+
+# Added with the Salesforce scraper + AI agent
+sf_profile/
+run_status.json
+audit_demo.csv
+audit_clean.csv
+audit_masked.csv
+*_SECURE.csv
