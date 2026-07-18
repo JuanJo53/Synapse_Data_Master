@@ -154,14 +154,14 @@ with tab_agent:
             blank = pd.Series([""] * len(exp))
             export_df = pd.DataFrame({
                 "Deal ID": exp.get("ROOFTOP_ACCOUNT_CAID", blank).values,
-                "Nombre": exp.get("PRODUCT_NAME", blank).values,
-                "Precio": exp.get("ASSET_TOTAL_PRICE", blank).values,
-                "Categoria": exp.get("GAP_TYPE", blank).values,
+                "Name": exp.get("PRODUCT_NAME", blank).values,
+                "Price": exp.get("ASSET_TOTAL_PRICE", blank).values,
+                "Category": exp.get("GAP_TYPE", blank).values,
             })
             stamp = datetime.now().strftime("%Y%m%d_%H%M")
             c1, c2 = st.columns(2)
             c1.download_button(
-                "⬇ Download (CSV — anonymized: Deal ID, Nombre, Precio, Categoria)",
+                "⬇ Download (CSV — anonymized: Deal ID, Name, Price, Category)",
                 export_df.to_csv(index=False).encode("utf-8"),
                 file_name=f"synapse_export_{stamp}.csv", mime="text/csv")
             report = (f"# Synapse Data Master — Report {stamp}\n\n"
