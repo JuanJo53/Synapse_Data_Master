@@ -173,3 +173,36 @@ inspect the page. Press Enter in the terminal to close it.
 > Note: the COAT audit is still being tuned to the live site. Its selectors live
 > in a clearly-marked block at the top of `coat_audit.py`; use `coat_test.py` to
 > confirm one account and adjust there if the page layout differs.
+
+---
+
+## 🤖 AI agent + web app (`synapse/`)
+
+On top of these scrapers there is an **AI layer**: a Streamlit web app where you
+ask in one sentence, and a Gemini agent runs the audit, computes the exact
+over/under-billing figures and writes a recommendation.
+
+```powershell
+cd synapse
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Highlights:
+
+- **Real agent** (Gemini function calling): it decides to run the audit, then to
+  analyze — it doesn't just chat.
+- **Exact numbers**: all dollar figures are computed in Python, never by the LLM,
+  so they can't be hallucinated.
+- **Demo mode**: runs on an anonymized copy with no browser or login — safe and
+  instant for presentations.
+- **Privacy by design**: dealer names and addresses are deleted, CAIDs are masked
+  (`CA11212XXX`) and product names become category codes (`TXT-042`). Only
+  aggregated totals are ever sent to the AI.
+
+Each teammate uses **their own** `GEMINI_API_KEY` — no key is stored in this repo.
+
+Full details, troubleshooting and the privacy helper scripts:
+**[`synapse/README.md`](synapse/README.md)**
