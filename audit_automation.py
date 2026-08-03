@@ -26,6 +26,9 @@ from pathlib import Path
 # ======================================================================
 CSV_PATH = "audit.csv"
 KEY_COLUMN = "MAPPING_PFA_ID"
+# When MAPPING_PFA_ID is blank, use this column's value instead (only if
+# MAPPING_PFA_ID itself is empty - it never overrides a present value).
+FALLBACK_KEY_COLUMN = "ASSET_PFA_ID"
 
 LOOKUP_COLUMNS = [
     "VIN Account Status",
@@ -231,7 +234,7 @@ def lookup_vinsolutions(page, key, row):
     result["AIS Status"] = _checked(ctx, "#MainContent_m_AISEnabled")
     rr = ctx.query_selector("#MainContent_chkRREnabled")
     result["Rates & Residuals as Enabled"] = (
-        "Yes" if (rr is not None and rr.is_checked()) else "Not found")
+        "Yes" if (rr is not None and rr.is_checked()) else "No")
     result["Max Number of Users"] = (
         _value(ctx, "#ctl00_MainContent_m_txt_MaxNumberOfUsers")
         or _value(ctx, "#ctl00_MainContent_m_txt_MaxNumberOfUsers_ClientState")
@@ -498,9 +501,19 @@ def _match_rule(product_name):
     return None
 
 
+EXACT_MATCH_CODES = {"svc-vinscan", "svc-target"}
+
 def _is_in_enabled(value, enabled_texts):
     v = str(value).strip().lower()
     if not v:
+        return False
+    if v in EXACT_MATCH_CODES:
+        for t in enabled_texts:
+            tl = t.strip().lower()
+            if tl == v:
+                return True
+            if tl.startswith(v) and (len(tl) == len(v) or not tl[len(v)].isalnum()):
+                return True
         return False
     return any(v == t.lower() or v in t.lower() for t in enabled_texts)
 
@@ -522,7 +535,7 @@ def load_mapping():
         _MAPPING = []
         return
     data = []
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with open(path, newline="", encoding=_read_encoding(path)) as f:
         reader = csv.DictReader(f, delimiter=_detect_delimiter(path))
         cols = reader.fieldnames or []
         if NAME_COL not in cols or FEATURE_IDS_COL not in cols:
@@ -690,10 +703,43 @@ SYSTEMS = [lookup_vinsolutions]
 # ======================================================================
 # ENGINE
 # ======================================================================
+_ENC_CACHE = {}
+
+
+def _read_encoding(path):
+    """Return the encoding to read a CSV with: UTF-8 (with optional BOM) when
+    it decodes cleanly, otherwise Windows-1252. Excel often re-saves CSVs as
+    Windows-1252, where byte 0xA0 (non-breaking space) is NOT valid UTF-8.
+    Cached per path so we only probe (and warn) once per run."""
+    key = str(path)
+    if key in _ENC_CACHE:
+        return _ENC_CACHE[key]
+    try:
+        with open(path, "rb") as fb:
+            if fb.read(4) == b"PK\x03\x04":          # ZIP magic = .xlsx, not CSV
+                log.error("%s looks like an Excel .xlsx workbook, not a CSV. "
+                          "Open it in Excel and use Save As -> CSV UTF-8.", path)
+    except Exception:
+        pass
+    enc = "latin-1"
+    for cand in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            with open(path, encoding=cand) as f:
+                f.read()
+            enc = cand
+            break
+        except UnicodeDecodeError:
+            continue
+    if enc != "utf-8-sig":
+        log.warning("%s is not UTF-8; reading as %s", path, enc)
+    _ENC_CACHE[key] = enc
+    return enc
+
+
 def _detect_delimiter(path):
     """Guess the CSV delimiter from the header line (comma/semicolon/tab/pipe)."""
     try:
-        with open(path, newline="", encoding="utf-8-sig") as f:
+        with open(path, newline="", encoding=_read_encoding(path)) as f:
             first = f.readline()
     except Exception:
         return ","
@@ -704,10 +750,18 @@ def _detect_delimiter(path):
 
 def read_rows(path):
     delim = _detect_delimiter(path)
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with open(path, newline="", encoding=_read_encoding(path)) as f:
         reader = csv.DictReader(f, delimiter=delim)
         rows = list(reader)
-        fieldnames = list(reader.fieldnames or [])
+        raw_fieldnames = list(reader.fieldnames or [])
+    # Strip leading/trailing whitespace from every header name.
+    # Excel sometimes saves headers as "ASSET_PFA_ID " (trailing space), which
+    # causes row.get("ASSET_PFA_ID") to silently return None.
+    fieldnames = [h.strip() for h in raw_fieldnames]
+    if fieldnames != raw_fieldnames:
+        renamed = {o: n for o, n in zip(raw_fieldnames, fieldnames) if o != n}
+        log.warning("stripped whitespace from %d header(s): %s", len(renamed), renamed)
+        rows = [{h.strip(): v for h, v in r.items()} for r in rows]
     log.info("CSV delimiter=%r; columns found: %s", delim, fieldnames)
     return rows, fieldnames, delim
 
@@ -725,10 +779,19 @@ def row_is_done(row):
     return all((row.get(c) or "").strip() for c in LOOKUP_COLUMNS)
 
 
-def fill_row(page, row):
+def get_key(row):
+    """MAPPING_PFA_ID if present, else fall back to ASSET_PFA_ID."""
     key = (row.get(KEY_COLUMN) or "").strip()
+    if key:
+        return key
+    return (row.get(FALLBACK_KEY_COLUMN) or "").strip()
+
+
+def fill_row(page, row):
+    key = get_key(row)
     if not key:
-        log.warning("row missing %s, skipping", KEY_COLUMN)
+        log.warning("row missing both %s and %s, skipping",
+                    KEY_COLUMN, FALLBACK_KEY_COLUMN)
         return row
     for system in SYSTEMS:
         try:
@@ -761,10 +824,17 @@ def main():
                   KEY_COLUMN, fieldnames)
         sys.exit(f"'{KEY_COLUMN}' column not found - check the headers logged "
                  f"above (wrong delimiter or different column name?).")
+    if FALLBACK_KEY_COLUMN not in fieldnames:
+        log.warning("Fallback key column %r not in CSV; rows with blank %s "
+                    "will be skipped instead of falling back",
+                    FALLBACK_KEY_COLUMN, KEY_COLUMN)
 
-    nonempty = sum(1 for r in rows if (r.get(KEY_COLUMN) or "").strip())
-    log.info("%d rows total; %d have a %s value (%d blank)",
-             len(rows), nonempty, KEY_COLUMN, len(rows) - nonempty)
+    nonempty = sum(1 for r in rows if get_key(r))
+    via_fallback = sum(1 for r in rows
+                       if not (r.get(KEY_COLUMN) or "").strip() and get_key(r))
+    log.info("%d rows total; %d have a usable key (%d via %s fallback); %d blank",
+             len(rows), nonempty, via_fallback, FALLBACK_KEY_COLUMN,
+             len(rows) - nonempty)
 
     for col in LOOKUP_COLUMNS + JUDGMENT_COLUMNS:
         if col not in fieldnames:
@@ -789,7 +859,7 @@ def main():
 
         total = len(rows)
         for i, row in enumerate(rows, 1):
-            key = (row.get(KEY_COLUMN) or "").strip()
+            key = get_key(row)
             if row_is_done(row):
                 log.info("[%d/%d] %s already done, skipping", i, total, key)
                 continue
