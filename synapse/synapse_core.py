@@ -236,7 +236,7 @@ def summary_to_text(summary: dict) -> str:
 # Uses the current Google GenAI SDK:  pip install google-genai
 # Get a key at https://aistudio.google.com/app/apikey  and set it as an
 # environment variable named GEMINI_API_KEY (the website also lets you paste it).
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 
 _SYSTEM = (
     "You are Synapse Data Master, a data-QA analyst for the 3WM team auditing "
